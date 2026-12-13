@@ -121,7 +121,8 @@ class PreviewCache:
     @staticmethod
     def normalize_parameters(parameters):
         return tuple(
-            (key, round(value, 4) if isinstance(value, float) else value)
+            (key, round(value, 4) if isinstance(value, float)
+             else tuple(value) if isinstance(value, list) else value)
             for key, value in sorted(parameters.items())
         )
 
