@@ -43,12 +43,6 @@ class EffectPanel(QFrame):
         self.fold.setToolTip("Afficher ou masquer les réglages")
         header.addWidget(self.fold, 1)
         outer.addLayout(header)
-        self.summary = QLabel()
-        self.summary.setWordWrap(True)
-        self.summary.setIndent(23)
-        self.summary.setStyleSheet("color: #9ca8b5; font-size: 11px;")
-        # Les blocs repliés ne contiennent plus de seconde ligne.
-        self.summary.hide()
         self.body = QWidget()
         self.body_layout = QVBoxLayout(self.body)
         self.body_layout.setContentsMargins(0, 3, 0, 2)
@@ -63,15 +57,11 @@ class EffectPanel(QFrame):
 
     def _fold_changed(self, expanded):
         self.body.setVisible(expanded)
-        self.summary.hide()
         self.fold.setArrowType(Qt.DownArrow if expanded else Qt.RightArrow)
         self.expanded_changed.emit(expanded)
 
     def set_expanded(self, expanded):
         self.fold.setChecked(expanded)
-
-    def set_summary(self, text):
-        self.summary.setText(text if self.isChecked() else "Désactivé")
 
     def isChecked(self):
         return self.check.isChecked()
@@ -104,7 +94,8 @@ class PaletteStrip(QWidget):
             color = QColor(value) if isinstance(value, str) else QColor(*value)
             left = round(i * self.width() / n)
             right = round((i + 1) * self.width() / n)
-            painter.fillRect(left, 0, max(0, right - left - 1), self.height(), color)
+            gap = 1 if self.width() / n >= 3 else 0
+            painter.fillRect(left, 0, max(0, right - left - gap), self.height(), color)
         painter.end()
 
 
@@ -316,8 +307,9 @@ class PaletteDialog(QDialog):
 from PySide6.QtWidgets import QGridLayout
 from palette_matching import (
     RGB_ANCHORS, ANCHOR_NAMES, MAX_REFERENCE_COLORS,
-    normalize_anchors, normalize_reference, extract_reference,
+    normalize_anchors, normalize_reference, extract_reference, remap_rgb, match_reference,
 )
+import numpy as np
 
 
 class RGBPaletteDialog(QDialog):
@@ -330,9 +322,8 @@ class RGBPaletteDialog(QDialog):
         self.reference = normalize_reference(reference)
         self.parameters = dict(parameters)
         self.result = result
-        self.preview_source = original.copy() if original is not None else None
-        if self.preview_source is not None:
-            self.preview_source.thumbnail((640, 480), Image.Resampling.LANCZOS)
+        self.preview_source = original
+        self.classic_preview = None
         self.preview_pixmap = None
         self.timer = QTimer(self)
         self.timer.setSingleShot(True)
@@ -415,7 +406,7 @@ class RGBPaletteDialog(QDialog):
         self.preview.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
         self.preview.setFrameShape(QFrame.StyledPanel)
         right.addWidget(self.preview, 1)
-        note = QLabel("L’aperçu rapide est calculé à résolution réduite. La référence impose une palette de sortie, mais ne reconnaît pas les objets ou matériaux de la scène.")
+        note = QLabel("L’aperçu part du rendu RGB de l’image d’aperçu principale (jusqu’à 2048 px). La référence impose les couleurs de sortie, mais ne reconnaît pas les objets ou matériaux.")
         note.setWordWrap(True)
         right.addWidget(note)
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
@@ -506,10 +497,18 @@ class RGBPaletteDialog(QDialog):
     def refresh_preview(self):
         if self.preview_source is None:
             return
-        params = dict(self.parameters, posterize_enabled=True, poster_mode="custom",
-                      poster_anchors=self.anchors, poster_reference=self.reference)
         try:
-            image = process_image(self.preview_source, params)
+            # Appliquer le flou, le bloom et la postérisation AVANT la
+            # réduction d'affichage : ne pas changer leur échelle avec le zoom.
+            # Le rendu de base reste inchangé pendant l'édition de la palette.
+            if self.classic_preview is None:
+                params = dict(self.parameters, posterize_enabled=True, poster_mode="rgb")
+                classic = process_image(self.preview_source, params)
+                classic.thumbnail((960, 720), Image.Resampling.NEAREST)
+                self.classic_preview = np.asarray(classic)
+            corrected = remap_rgb(self.classic_preview, self.anchors)
+            corrected = match_reference(corrected, self.reference)
+            image = Image.fromarray(corrected)
             self.preview_pixmap = QPixmap.fromImage(ImageQt(image))
             self.show_preview()
         except Exception as exc:
