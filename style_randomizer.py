@@ -8,6 +8,7 @@ sept paramètres sur l'intégralité de leurs plages techniques.
 import random
 
 from palette_engine import DEFAULT_PALETTE
+from palette_matching import RGB_ANCHORS
 
 
 DEFAULT_PARAMETERS = {
@@ -17,6 +18,8 @@ DEFAULT_PARAMETERS = {
     "poster_levels": 5,
     "poster_mode": "rgb",
     "poster_palette": DEFAULT_PALETTE,
+    "poster_anchors": RGB_ANCHORS,
+    "poster_reference": (),
     "noise_amount": 0,
     "blue_strength": 1.40,
     "yellow_strength": 1.10,
