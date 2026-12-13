@@ -15,6 +15,7 @@ from palette_engine import (
     normalize_palette, shade_rows,
 )
 from processor import process_image
+from spatial_harmony import harmonize_from_file
 
 
 class EffectPanel(QFrame):
@@ -502,12 +503,16 @@ class RGBPaletteDialog(QDialog):
             # réduction d'affichage : ne pas changer leur échelle avec le zoom.
             # Le rendu de base reste inchangé pendant l'édition de la palette.
             if self.classic_preview is None:
-                params = dict(self.parameters, posterize_enabled=True, poster_mode="rgb")
+                params = dict(self.parameters, posterize_enabled=True, poster_mode="rgb", spatial_enabled=False)
                 classic = process_image(self.preview_source, params)
                 classic.thumbnail((960, 720), Image.Resampling.NEAREST)
                 self.classic_preview = np.asarray(classic)
             corrected = remap_rgb(self.classic_preview, self.anchors)
             corrected = match_reference(corrected, self.reference)
+            if self.parameters.get("spatial_enabled", False):
+                corrected = harmonize_from_file(corrected, self.parameters.get("spatial_reference_path", ""),
+                                                 self.parameters.get("spatial_strength", 75),
+                                                 self.parameters.get("spatial_light", 0))
             image = Image.fromarray(corrected)
             self.preview_pixmap = QPixmap.fromImage(ImageQt(image))
             self.show_preview()
