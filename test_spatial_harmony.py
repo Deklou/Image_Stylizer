@@ -37,5 +37,31 @@ class SpatialHarmonyTests(unittest.TestCase):
                                           spatial_harmonize(self.source, self.reference, 100, 0))
 
 
+    def test_pipeline_placement_and_legacy_default(self):
+        from unittest.mock import patch
+        from processor import process_image, build_suffix
+        from style_randomizer import DEFAULT_PARAMETERS
+        from effects import posterize_np
+
+        params = dict(DEFAULT_PARAMETERS, spatial_enabled=True, spatial_reference_path="reference.png",
+                      blur_enabled=False, bloom_enabled=False, noise_enabled=False,
+                      grade_enabled=False, contrast_enabled=False, vignette_enabled=False,
+                      poster_mode="rgb", posterize_enabled=True, poster_levels=5)
+        image = Image.fromarray(self.source)
+        def correction(array, *args):
+            return np.minimum(array.astype(np.uint16) + 15, 255).astype(np.uint8)
+
+        with patch("processor.harmonize_from_file", side_effect=correction):
+            pre = np.asarray(process_image(image, dict(params, spatial_stage="pre_posterize")))
+            post = np.asarray(process_image(image, dict(params, spatial_stage="post_style")))
+            legacy = dict(params)
+            legacy.pop("spatial_stage")
+            np.testing.assert_array_equal(pre, posterize_np(correction(self.source), 5))
+            np.testing.assert_array_equal(post, correction(posterize_np(self.source, 5)))
+            np.testing.assert_array_equal(np.asarray(process_image(image, legacy)), post)
+        self.assertNotEqual(build_suffix(dict(params, spatial_stage="pre_posterize")),
+                            build_suffix(dict(params, spatial_stage="post_style")))
+
+
 if __name__ == "__main__":
     unittest.main()
