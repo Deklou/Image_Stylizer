@@ -232,6 +232,7 @@ class ImageStylizerWindow(QMainWindow):
         self.palette_colors = DEFAULT_PALETTE
         self.rgb_anchors = RGB_ANCHORS
         self.reference_colors = ()
+        self.spatial_reference_path = ""
 
         # Cinq effets, sept réglages. Le bloom et l'étalonnage possèdent
         # chacun deux réglages mais un seul interrupteur par effet.
@@ -279,6 +280,27 @@ class ImageStylizerWindow(QMainWindow):
         self.add_effect_group(settings_layout, "Vignettage", "vignette_enabled", [
             ("Intensité", "vignette_amount", 0, 100, 30, 1),
         ], checked=False)
+
+        spatial_layout = self.add_effect_group(settings_layout, "Harmonisation spatiale", "spatial_enabled", [
+            ("Intensité", "spatial_strength", 0, 100, 75, 1),
+            ("Lumière", "spatial_light", 0, 100, 0, 1),
+        ], checked=False)
+        self.controls["spatial_strength"].setToolTip("0 : aucune correction ; 100 : correction maximale.")
+        self.controls["spatial_light"].setToolTip("0 : conserver la luminosité ; 100 : rapprocher aussi la lumière de la référence.")
+        self.spatial_reference_label = QLabel()
+        self.spatial_reference_label.setWordWrap(True)
+        spatial_layout.addWidget(self.spatial_reference_label)
+        spatial_actions = QHBoxLayout()
+        choose_reference = QPushButton("Choisir une référence…")
+        choose_reference.clicked.connect(self.choose_spatial_reference)
+        spatial_actions.addWidget(choose_reference, 1)
+        self.clear_spatial_button = QPushButton("Retirer")
+        self.clear_spatial_button.clicked.connect(self.clear_spatial_reference)
+        spatial_actions.addWidget(self.clear_spatial_button)
+        spatial_layout.addLayout(spatial_actions)
+        spatial_note = QLabel("Image déjà stylisée, même cadrage. La correction est locale et conserve les détails de l'image source.")
+        spatial_note.setWordWrap(True)
+        spatial_layout.addWidget(spatial_note)
 
         self.refresh_effect_summaries()
         settings_layout.addStretch()
@@ -570,7 +592,36 @@ class ImageStylizerWindow(QMainWindow):
         for group in self.effect_groups.values():
             group.set_expanded(expanded)
 
+    def choose_spatial_reference(self):
+        start = str(Path(self.spatial_reference_path).parent) if self.spatial_reference_path else ""
+        path, _ = QFileDialog.getOpenFileName(self, "Choisir une image de référence déjà stylisée", start,
+                                             "Images (*.png *.jpg *.jpeg *.webp *.bmp *.tif *.tiff);;Tous les fichiers (*)")
+        if not path:
+            return
+        try:
+            with Image.open(path) as image:
+                image.verify()
+        except Exception as exc:
+            QMessageBox.warning(self, "Référence illisible", str(exc))
+            return
+        self.spatial_reference_path = str(Path(path).resolve())
+        self.on_parameter_changed()
+
+    def clear_spatial_reference(self):
+        self.spatial_reference_path = ""
+        self.on_parameter_changed()
+
     def refresh_effect_summaries(self):
+        path = self.spatial_reference_path
+        if path:
+            name = Path(path).name
+            self.spatial_reference_label.setText("Référence : " + name if Path(path).is_file()
+                                                else "Référence introuvable : " + name)
+            self.spatial_reference_label.setToolTip(path)
+        else:
+            self.spatial_reference_label.setText("Aucune référence sélectionnée")
+            self.spatial_reference_label.setToolTip("")
+        self.clear_spatial_button.setEnabled(bool(path))
         # Aucun résumé sur une ligne supplémentaire dans les sections repliées.
         mode = self.poster_mode.currentData()
         self.palette_panel.setVisible(mode in ("custom", "palette"))
@@ -748,6 +799,7 @@ class ImageStylizerWindow(QMainWindow):
         values["poster_palette"] = tuple(self.palette_colors)
         values["poster_anchors"] = tuple(self.rgb_anchors)
         values["poster_reference"] = tuple(self.reference_colors)
+        values["spatial_reference_path"] = self.spatial_reference_path
         values["noise_seed"] = int(self.noise_seed_control.value())
         for key, group in self.effect_groups.items():
             values[key] = bool(group.isChecked())
@@ -767,6 +819,7 @@ class ImageStylizerWindow(QMainWindow):
             self.palette_colors = normalize_palette(values.get("poster_palette"))
             self.rgb_anchors = normalize_anchors(values.get("poster_anchors"))
             self.reference_colors = normalize_reference(values.get("poster_reference"))
+            self.spatial_reference_path = str(values.get("spatial_reference_path") or "")
             # Les presets créés avec la première version restent lisibles.
             if values.get("poster_mode") == "palette" and self.poster_mode.findData("palette") < 0:
                 self.poster_mode.addItem("Palette dynamique (ancienne)", "palette")
@@ -796,6 +849,8 @@ class ImageStylizerWindow(QMainWindow):
         parameters['poster_palette'] = self.palette_colors
         parameters['poster_anchors'] = self.rgb_anchors
         parameters['poster_reference'] = self.reference_colors
+        for key in ("spatial_enabled", "spatial_strength", "spatial_light", "spatial_reference_path"):
+            parameters[key] = self.get_parameters()[key]
         self.switch_to_custom_preset()
         self.set_parameters(parameters)
         self.style_info_label.setText(f"Inspiration : {family}")
@@ -1283,6 +1338,13 @@ class ImageStylizerWindow(QMainWindow):
         if not self.output_dir:
             QMessageBox.warning(self, "Exportation", "Sélectionne d'abord un dossier de sortie.")
             return
+
+        parameters = self.get_parameters()
+        if parameters.get("spatial_enabled") and parameters.get("spatial_strength", 0) > 0:
+            reference = parameters.get("spatial_reference_path")
+            if not reference or not Path(reference).is_file():
+                QMessageBox.warning(self, "Harmonisation spatiale", "Choisis une référence valide ou désactive l'harmonisation avant l'export.")
+                return
 
         dialog = ExportOptionsDialog(len(self.input_paths), self.settings, self)
         if dialog.exec() != QDialog.Accepted:
