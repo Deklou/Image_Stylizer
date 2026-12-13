@@ -20,6 +20,7 @@ from effects import (
 
 
 from palette_engine import normalize_palette, posterize_palette
+from palette_matching import RGB_ANCHORS, normalize_anchors, normalize_reference, remap_rgb, match_reference
 
 
 DEFAULT_NOISE_SEED = 12345
@@ -79,6 +80,12 @@ def process_image(image, parameters):
     if parameters.get("vignette_enabled", False):
         img_np = apply_vignette(img_np, parameters.get("vignette_amount", 30))
 
+    # Le nouveau mode part strictement du rendu RGB classique, puis
+    # corrige les couleurs. L'ancienne palette dynamique reste compatible.
+    if parameters.get("posterize_enabled", True) and parameters.get("poster_mode") == "custom":
+        img_np = remap_rgb(img_np, parameters.get("poster_anchors", RGB_ANCHORS))
+        img_np = match_reference(img_np, parameters.get("poster_reference", ()))
+
     return Image.fromarray(img_np)
 
 
@@ -116,6 +123,12 @@ def build_suffix(parameters):
         colors = normalize_palette(parameters.get("poster_palette"))
         digest = hashlib.sha256(",".join(colors).encode("ascii")).hexdigest()[:10]
         suffix += f"_P{digest}"
+    if parameters.get("posterize_enabled", True) and parameters.get("poster_mode") == "custom":
+        anchors = normalize_anchors(parameters.get("poster_anchors"))
+        reference = normalize_reference(parameters.get("poster_reference"))
+        if anchors != RGB_ANCHORS or reference:
+            digest = hashlib.sha256((",".join(anchors) + "|" + ",".join(reference)).encode("ascii")).hexdigest()[:10]
+            suffix += f"_PC{digest}"
     return suffix
 
 
