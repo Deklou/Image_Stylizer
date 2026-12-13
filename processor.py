@@ -6,6 +6,7 @@ on active alors tous les effets et on adopte la seed par défaut.
 
 from pathlib import Path
 import errno
+import hashlib
 import os
 import tempfile
 
@@ -16,6 +17,9 @@ from effects import (
     add_noise, apply_vignette, adjust_contrast, bloom,
     color_grade, gaussian_blur, posterize_np,
 )
+
+
+from palette_engine import normalize_palette, posterize_palette
 
 
 DEFAULT_NOISE_SEED = 12345
@@ -37,8 +41,22 @@ def process_image(image, parameters):
             parameters["bloom_intensity"],
         )
 
+    palette_mode = (parameters.get("posterize_enabled", True)
+                    and parameters.get("poster_mode", "rgb") == "palette")
+    grade_on = parameters.get("grade_enabled", True) and (
+        parameters["blue_strength"] != 1.0 or parameters["yellow_strength"] != 1.0
+    )
+    # En mode palette, étalonner avant la quantification pour que les
+    # couleurs choisies ne soient pas dénaturées par le filtre Bleu/Jaune.
+    if palette_mode and grade_on:
+        img_np = color_grade(img_np, parameters["blue_strength"], parameters["yellow_strength"])
+
     if parameters.get("posterize_enabled", True):
-        img_np = posterize_np(img_np, parameters["poster_levels"])
+        if palette_mode:
+            img_np = posterize_palette(img_np, parameters.get("poster_palette"),
+                                       parameters["poster_levels"])
+        else:
+            img_np = posterize_np(img_np, parameters["poster_levels"])
 
     if parameters.get("noise_enabled", True) and parameters["noise_amount"] > 0:
         img_np = add_noise(
@@ -47,9 +65,7 @@ def process_image(image, parameters):
             seed=parameters.get("noise_seed", DEFAULT_NOISE_SEED),
         )
 
-    if parameters.get("grade_enabled", True) and (
-        parameters["blue_strength"] != 1.0 or parameters["yellow_strength"] != 1.0
-    ):
+    if grade_on and not palette_mode:
         img_np = color_grade(
             img_np,
             parameters["blue_strength"],
@@ -96,6 +112,10 @@ def build_suffix(parameters):
             f"_C{round(float(parameters.get('contrast_factor', 1.0)) * 100)}"
             f"_V{round(float(parameters.get('vignette_amount', 30)))}"
         )
+    if parameters.get("posterize_enabled", True) and parameters.get("poster_mode") == "palette":
+        colors = normalize_palette(parameters.get("poster_palette"))
+        digest = hashlib.sha256(",".join(colors).encode("ascii")).hexdigest()[:10]
+        suffix += f"_P{digest}"
     return suffix
 
 
