@@ -6,6 +6,7 @@ on active alors tous les effets et on adopte la seed par défaut.
 
 from pathlib import Path
 import errno
+import hashlib
 import os
 import tempfile
 
@@ -16,6 +17,11 @@ from effects import (
     add_noise, apply_vignette, adjust_contrast, bloom,
     color_grade, gaussian_blur, posterize_np,
 )
+
+
+from palette_engine import normalize_palette, posterize_palette
+from palette_matching import RGB_ANCHORS, normalize_anchors, normalize_reference, remap_rgb, match_reference
+from spatial_harmony import harmonize_from_file, reference_version
 
 
 DEFAULT_NOISE_SEED = 12345
@@ -37,8 +43,30 @@ def process_image(image, parameters):
             parameters["bloom_intensity"],
         )
 
+    # Les anciens presets sans emplacement gardent leur rendu historique.
+    spatial_on = parameters.get("spatial_enabled", False)
+    spatial_stage = parameters.get("spatial_stage", "post_style")
+    if spatial_on and spatial_stage == "pre_posterize":
+        img_np = harmonize_from_file(img_np, parameters.get("spatial_reference_path", ""),
+                                     parameters.get("spatial_strength", 75),
+                                     parameters.get("spatial_light", 0))
+
+    palette_mode = (parameters.get("posterize_enabled", True)
+                    and parameters.get("poster_mode", "rgb") == "palette")
+    grade_on = parameters.get("grade_enabled", True) and (
+        parameters["blue_strength"] != 1.0 or parameters["yellow_strength"] != 1.0
+    )
+    # En mode palette, étalonner avant la quantification pour que les
+    # couleurs choisies ne soient pas dénaturées par le filtre Bleu/Jaune.
+    if palette_mode and grade_on:
+        img_np = color_grade(img_np, parameters["blue_strength"], parameters["yellow_strength"])
+
     if parameters.get("posterize_enabled", True):
-        img_np = posterize_np(img_np, parameters["poster_levels"])
+        if palette_mode:
+            img_np = posterize_palette(img_np, parameters.get("poster_palette"),
+                                       parameters["poster_levels"])
+        else:
+            img_np = posterize_np(img_np, parameters["poster_levels"])
 
     if parameters.get("noise_enabled", True) and parameters["noise_amount"] > 0:
         img_np = add_noise(
@@ -47,9 +75,7 @@ def process_image(image, parameters):
             seed=parameters.get("noise_seed", DEFAULT_NOISE_SEED),
         )
 
-    if parameters.get("grade_enabled", True) and (
-        parameters["blue_strength"] != 1.0 or parameters["yellow_strength"] != 1.0
-    ):
+    if grade_on and not palette_mode:
         img_np = color_grade(
             img_np,
             parameters["blue_strength"],
@@ -63,6 +89,18 @@ def process_image(image, parameters):
     if parameters.get("vignette_enabled", False):
         img_np = apply_vignette(img_np, parameters.get("vignette_amount", 30))
 
+    # Le nouveau mode part strictement du rendu RGB classique, puis
+    # corrige les couleurs. L'ancienne palette dynamique reste compatible.
+    if parameters.get("posterize_enabled", True) and parameters.get("poster_mode") == "custom":
+        img_np = remap_rgb(img_np, parameters.get("poster_anchors", RGB_ANCHORS))
+        img_np = match_reference(img_np, parameters.get("poster_reference", ()))
+
+    # Harmonisation indépendante du mode de postérisation : apprend une
+    # correction locale sur le rendu final sans remplacer sa géométrie.
+    if spatial_on and spatial_stage != "pre_posterize":
+        img_np = harmonize_from_file(img_np, parameters.get("spatial_reference_path", ""),
+                                     parameters.get("spatial_strength", 75),
+                                     parameters.get("spatial_light", 0))
     return Image.fromarray(img_np)
 
 
@@ -96,6 +134,23 @@ def build_suffix(parameters):
             f"_C{round(float(parameters.get('contrast_factor', 1.0)) * 100)}"
             f"_V{round(float(parameters.get('vignette_amount', 30)))}"
         )
+    if parameters.get("posterize_enabled", True) and parameters.get("poster_mode") == "palette":
+        colors = normalize_palette(parameters.get("poster_palette"))
+        digest = hashlib.sha256(",".join(colors).encode("ascii")).hexdigest()[:10]
+        suffix += f"_P{digest}"
+    if parameters.get("posterize_enabled", True) and parameters.get("poster_mode") == "custom":
+        anchors = normalize_anchors(parameters.get("poster_anchors"))
+        reference = normalize_reference(parameters.get("poster_reference"))
+        if anchors != RGB_ANCHORS or reference:
+            digest = hashlib.sha256((",".join(anchors) + "|" + ",".join(reference)).encode("ascii")).hexdigest()[:10]
+            suffix += f"_PC{digest}"
+    path = parameters.get("spatial_reference_path", "")
+    strength = int(parameters.get("spatial_strength", 75))
+    if parameters.get("spatial_enabled", False) and path and strength > 0:
+        digest = hashlib.sha256(repr((path, reference_version(path))).encode("utf-8")).hexdigest()[:10]
+        suffix += f"_H{strength}L{int(parameters.get('spatial_light', 0))}_{digest}"
+        if parameters.get("spatial_stage") == "pre_posterize":
+            suffix += "_PRE"
     return suffix
 
 

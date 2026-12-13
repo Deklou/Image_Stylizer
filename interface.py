@@ -3,7 +3,7 @@ import secrets
 import os
 
 from PIL import Image
-from PIL.ImageQt import ImageQt
+from PIL.ImageQt import ImageQt, fromqpixmap
 from PySide6.QtCore import Qt, QTimer, QEvent
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (
@@ -45,6 +45,9 @@ from widgets import ImageCanvas, ViewTransform
 from style_randomizer import DEFAULT_PARAMETERS, STYLE_FAMILIES, generate_style
 from widgets import ResettableSlider, LoadingBorder
 from gallery import ImageGalleryDialog
+from palette_engine import DEFAULT_PALETTE, normalize_palette, generated_palette
+from palette_ui import EffectPanel, PaletteDialog, PaletteStrip, RGBPaletteDialog
+from palette_matching import RGB_ANCHORS, normalize_anchors, normalize_reference
 
 
 class ImageStylizerWindow(QMainWindow):
@@ -216,10 +219,20 @@ class ImageStylizerWindow(QMainWindow):
         parameters_title = QLabel("Paramètres")
         parameters_title.setStyleSheet("font-size: 18px; font-weight: bold;")
         settings_layout.addWidget(parameters_title)
+        fold_row = QHBoxLayout()
+        for text, expanded in (("Tout réduire", False), ("Tout déplier", True)):
+            button = QPushButton(text)
+            button.clicked.connect(lambda _=False, value=expanded: self.set_all_effects_expanded(value))
+            fold_row.addWidget(button)
+        settings_layout.addLayout(fold_row)
 
         self.controls = {}
         self.scales = {}
         self.effect_groups = {}
+        self.palette_colors = DEFAULT_PALETTE
+        self.rgb_anchors = RGB_ANCHORS
+        self.reference_colors = ()
+        self.spatial_reference_path = ""
 
         # Cinq effets, sept réglages. Le bloom et l'étalonnage possèdent
         # chacun deux réglages mais un seul interrupteur par effet.
@@ -230,9 +243,28 @@ class ImageStylizerWindow(QMainWindow):
             ("Seuil", "bloom_threshold", 0, 255, 100, 1),
             ("Intensité", "bloom_intensity", 0, 200, 20, 100),
         ])
-        self.add_effect_group(settings_layout, "Postérisation", "posterize_enabled", [
+        poster_layout = self.add_effect_group(settings_layout, "Postérisation", "posterize_enabled", [
             ("Niveaux", "poster_levels", 2, 20, 5, 1),
         ])
+        self.poster_mode = QComboBox()
+        self.poster_mode.addItem("RGB classique", "rgb")
+        self.poster_mode.addItem("Palette personnalisée", "custom")
+        self.poster_mode.setToolTip("Palette personnalisée : modifier le rendu RGB classique ou l’harmoniser avec une référence.")
+        poster_layout.insertWidget(0, self.poster_mode)
+        self.palette_panel = QWidget()
+        palette_layout = QVBoxLayout(self.palette_panel)
+        palette_layout.setContentsMargins(0, 3, 0, 0)
+        palette_layout.setSpacing(4)
+        self.palette_strip = PaletteStrip(self.rgb_anchors)
+        palette_layout.addWidget(self.palette_strip)
+        self.palette_info = QLabel()
+        self.palette_info.setWordWrap(True)
+        palette_layout.addWidget(self.palette_info)
+        edit_palette = QPushButton("Modifier la palette…")
+        edit_palette.clicked.connect(self.open_palette_editor)
+        palette_layout.addWidget(edit_palette)
+        poster_layout.addWidget(self.palette_panel)
+        self.poster_mode.currentIndexChanged.connect(lambda _: self.on_parameter_changed())
         noise_layout = self.add_effect_group(settings_layout, "Bruit", "noise_enabled", [
             ("Quantité", "noise_amount", 0, 50, 0, 1),
         ])
@@ -249,6 +281,35 @@ class ImageStylizerWindow(QMainWindow):
             ("Intensité", "vignette_amount", 0, 100, 30, 1),
         ], checked=False)
 
+        spatial_layout = self.add_effect_group(settings_layout, "Harmonisation spatiale", "spatial_enabled", [
+            ("Intensité", "spatial_strength", 0, 100, 75, 1),
+            ("Lumière", "spatial_light", 0, 100, 0, 1),
+        ], checked=False)
+        self.spatial_stage_combo = QComboBox()
+        self.spatial_stage_combo.addItem("Avant postérisation", "pre_posterize")
+        self.spatial_stage_combo.addItem("Après stylisation", "post_style")
+        self.spatial_stage_combo.setToolTip("Avant : recrée les aplats RGB après correction. Après : rapproche directement les couleurs finales.")
+        self.spatial_stage_combo.currentIndexChanged.connect(lambda _: self.on_parameter_changed())
+        spatial_layout.insertWidget(0, self.spatial_stage_combo)
+        self.controls["spatial_strength"].setToolTip("0 : aucune correction ; 100 : correction maximale.")
+        self.controls["spatial_light"].setToolTip("0 : conserver la luminosité ; 100 : rapprocher aussi la lumière de la référence.")
+        self.spatial_reference_label = QLabel()
+        self.spatial_reference_label.setWordWrap(True)
+        spatial_layout.addWidget(self.spatial_reference_label)
+        spatial_actions = QHBoxLayout()
+        choose_reference = QPushButton("Choisir une référence…")
+        choose_reference.clicked.connect(self.choose_spatial_reference)
+        spatial_actions.addWidget(choose_reference, 1)
+        self.clear_spatial_button = QPushButton("Retirer")
+        self.clear_spatial_button.clicked.connect(self.clear_spatial_reference)
+        spatial_actions.addWidget(self.clear_spatial_button)
+        spatial_layout.addLayout(spatial_actions)
+        self.spatial_note = QLabel()
+        spatial_note = self.spatial_note
+        spatial_note.setWordWrap(True)
+        spatial_layout.addWidget(spatial_note)
+
+        self.refresh_effect_summaries()
         settings_layout.addStretch()
         settings_scroll = QScrollArea()
         settings_scroll.setFixedWidth(360)
@@ -522,22 +583,92 @@ class ImageStylizerWindow(QMainWindow):
         return True
 
     def add_effect_group(self, layout, title, enabled_key, parameters, checked=True):
-        group = QGroupBox(title)
-        group.setCheckable(True)
-        group.setChecked(checked)
-        group_layout = QVBoxLayout(group)
-        group_layout.setContentsMargins(9, 10, 9, 5)
-        group_layout.setSpacing(4)
+        preference = f"ui/effects/{enabled_key}/expanded"
+        expanded = self.settings.value(preference, enabled_key == "posterize_enabled", type=bool)
+        group = EffectPanel(title, checked, expanded)
+        group.summary_parameters = [(label, key) for label, key, *_ in parameters]
         self.effect_groups[enabled_key] = group
-
         for label, key, minimum, maximum, default, scale in parameters:
-            self.add_parameter_row(
-                group_layout, label, key, minimum, maximum, default, scale
-            )
-
+            self.add_parameter_row(group.body_layout, label, key, minimum, maximum, default, scale)
         group.toggled.connect(lambda _checked: self.on_parameter_changed())
+        group.expanded_changed.connect(lambda opened, k=preference: self.settings.setValue(k, opened))
         layout.addWidget(group)
-        return group_layout
+        return group.body_layout
+
+    def set_all_effects_expanded(self, expanded):
+        for group in self.effect_groups.values():
+            group.set_expanded(expanded)
+
+    def choose_spatial_reference(self):
+        start = self.settings.value("ui/reference_dir", "", type=str)
+        if not start or not Path(start).is_dir():
+            start = str(Path(self.spatial_reference_path).parent) if self.spatial_reference_path else str(self.last_input_dir or "")
+        path, _ = QFileDialog.getOpenFileName(self, "Choisir une image de référence", start,
+                                             "Images (*.png *.jpg *.jpeg *.webp *.bmp *.tif *.tiff);;Tous les fichiers (*)")
+        if not path:
+            return
+        try:
+            with Image.open(path) as image:
+                image.verify()
+        except Exception as exc:
+            QMessageBox.warning(self, "Référence illisible", str(exc))
+            return
+        selected = Path(path).resolve()
+        self.spatial_reference_path = str(selected)
+        self.settings.setValue("ui/reference_dir", str(selected.parent))
+        self.on_parameter_changed()
+
+    def clear_spatial_reference(self):
+        self.spatial_reference_path = ""
+        self.on_parameter_changed()
+
+    def refresh_effect_summaries(self):
+        stage = self.spatial_stage_combo.currentData()
+        self.spatial_note.setText(
+            "Mode expérimental : la postérisation recrée les aplats après correction. Référence de même cadrage ; une image originale non stylisée peut mieux convenir."
+            if stage == "pre_posterize" else
+            "Image déjà stylisée, même cadrage. Correction locale des couleurs finales."
+        )
+        path = self.spatial_reference_path
+        if path:
+            name = Path(path).name
+            self.spatial_reference_label.setText("Référence : " + name if Path(path).is_file()
+                                                else "Référence introuvable : " + name)
+            self.spatial_reference_label.setToolTip(path)
+        else:
+            self.spatial_reference_label.setText("Aucune référence sélectionnée")
+            self.spatial_reference_label.setToolTip("")
+        self.clear_spatial_button.setEnabled(bool(path))
+        # Aucun résumé sur une ligne supplémentaire dans les sections repliées.
+        mode = self.poster_mode.currentData()
+        self.palette_panel.setVisible(mode in ("custom", "palette"))
+        if mode == "palette":
+            self.palette_strip.set_colors(self.palette_colors)
+            self.palette_info.setText("Ancienne palette dynamique")
+        elif self.reference_colors:
+            self.palette_strip.set_colors(self.reference_colors)
+            self.palette_info.setText(f"Référence · {len(self.reference_colors)} couleurs")
+        else:
+            self.palette_strip.set_colors(self.rgb_anchors)
+            self.palette_info.setText("RGB classique modifiable")
+
+    def open_palette_editor(self):
+        result = None
+        if self.result_pixmap is not None and self._preview_state in ("ready", "cached"):
+            result = fromqpixmap(self.result_pixmap).convert("RGB")
+        if self.poster_mode.currentData() == "palette":
+            dialog = PaletteDialog(self.palette_colors, self.get_parameters(),
+                                   self.original_image, result, self)
+            if dialog.exec() == QDialog.Accepted:
+                self.palette_colors = normalize_palette(dialog.colors)
+                self.on_parameter_changed()
+        else:
+            dialog = RGBPaletteDialog(self.rgb_anchors, self.reference_colors,
+                                      self.get_parameters(), self.original_image, result, self)
+            if dialog.exec() == QDialog.Accepted:
+                self.rgb_anchors = normalize_anchors(dialog.anchors)
+                self.reference_colors = normalize_reference(dialog.reference)
+                self.on_parameter_changed()
 
     def add_parameter_row(self, layout, label, key, minimum, maximum, default, scale=1):
         row = QHBoxLayout()
@@ -662,6 +793,7 @@ class ImageStylizerWindow(QMainWindow):
     def on_parameter_changed(self):
         if self.applying_preset:
             return
+        self.refresh_effect_summaries()
         # Modifier manuellement un effet ne modifie jamais le preset sauvegardé.
         if self.preset_combo.currentIndex() != 0:
             self.preset_combo.blockSignals(True)
@@ -680,6 +812,12 @@ class ImageStylizerWindow(QMainWindow):
             else:
                 values[key] = float(value)
 
+        values["poster_mode"] = self.poster_mode.currentData()
+        values["poster_palette"] = tuple(self.palette_colors)
+        values["poster_anchors"] = tuple(self.rgb_anchors)
+        values["poster_reference"] = tuple(self.reference_colors)
+        values["spatial_reference_path"] = self.spatial_reference_path
+        values["spatial_stage"] = self.spatial_stage_combo.currentData()
         values["noise_seed"] = int(self.noise_seed_control.value())
         for key, group in self.effect_groups.items():
             values[key] = bool(group.isChecked())
@@ -696,11 +834,26 @@ class ImageStylizerWindow(QMainWindow):
             for key, control in self.controls.items():
                 control.setValue(values[key])
             self.noise_seed_control.setValue(int(values["noise_seed"]))
+            self.palette_colors = normalize_palette(values.get("poster_palette"))
+            self.rgb_anchors = normalize_anchors(values.get("poster_anchors"))
+            self.reference_colors = normalize_reference(values.get("poster_reference"))
+            self.spatial_reference_path = str(values.get("spatial_reference_path") or "")
+            stage = parameters.get("spatial_stage")
+            if stage is None:
+                stage = "post_style" if parameters.get("spatial_enabled", False) else "pre_posterize"
+            stage_index = self.spatial_stage_combo.findData(stage)
+            self.spatial_stage_combo.setCurrentIndex(max(0, stage_index))
+            # Les presets créés avec la première version restent lisibles.
+            if values.get("poster_mode") == "palette" and self.poster_mode.findData("palette") < 0:
+                self.poster_mode.addItem("Palette dynamique (ancienne)", "palette")
+            mode_index = self.poster_mode.findData(values.get("poster_mode", "rgb"))
+            self.poster_mode.setCurrentIndex(max(0, mode_index))
             for key, group in self.effect_groups.items():
                 group.setChecked(bool(values[key]))
         finally:
             self.applying_preset = False
         # Un seul recalcul, lorsque tous les contrôles ont été mis à jour.
+        self.refresh_effect_summaries()
         self.update_preview()
 
     def switch_to_custom_preset(self):
@@ -714,6 +867,13 @@ class ImageStylizerWindow(QMainWindow):
     def randomize_parameters(self):
         family_filter = self.style_family_combo.currentData()
         family, parameters = generate_style(family=family_filter)
+        # L'exploration fait varier les effets, pas la palette explicitement choisie.
+        parameters['poster_mode'] = self.poster_mode.currentData()
+        parameters['poster_palette'] = self.palette_colors
+        parameters['poster_anchors'] = self.rgb_anchors
+        parameters['poster_reference'] = self.reference_colors
+        for key in ("spatial_enabled", "spatial_strength", "spatial_light", "spatial_reference_path", "spatial_stage"):
+            parameters[key] = self.get_parameters()[key]
         self.switch_to_custom_preset()
         self.set_parameters(parameters)
         self.style_info_label.setText(f"Inspiration : {family}")
@@ -1201,6 +1361,13 @@ class ImageStylizerWindow(QMainWindow):
         if not self.output_dir:
             QMessageBox.warning(self, "Exportation", "Sélectionne d'abord un dossier de sortie.")
             return
+
+        parameters = self.get_parameters()
+        if parameters.get("spatial_enabled") and parameters.get("spatial_strength", 0) > 0:
+            reference = parameters.get("spatial_reference_path")
+            if not reference or not Path(reference).is_file():
+                QMessageBox.warning(self, "Harmonisation spatiale", "Choisis une référence valide ou désactive l'harmonisation avant l'export.")
+                return
 
         dialog = ExportOptionsDialog(len(self.input_paths), self.settings, self)
         if dialog.exec() != QDialog.Accepted:
