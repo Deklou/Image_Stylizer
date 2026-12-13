@@ -28,3 +28,14 @@ Les presets et préférences restent enregistrés localement sur le PC.
 - Les groupes repliés tiennent sur une seule ligne et leur état est enregistré dans les préférences locales, indépendamment des presets.
 
 Tests du moteur : `python -m unittest test_palette`.
+
+## Harmonisation spatiale (expérimentale)
+
+- Déplier **Harmonisation spatiale**, activer l'effet et choisir une référence déjà stylisée de la même scène, avec un cadrage et un rapport largeur/hauteur proches.
+- **Intensité** règle la force des corrections (75 par défaut) ; **Lumière** à 0 conserve la luminosité source dans Lab autant que le gamut RGB le permet. À 100, elle rapproche également la luminosité locale de la référence.
+- Le moteur compare les positions et contours, tente de compenser les petits décalages de translation, puis apprend des corrections locales tenant compte de la couleur source. Il ne copie pas les pixels ni la géométrie de référence.
+- Les objets déplacés et les zones sans détails peuvent créer de mauvaises correspondances. Le mode peut également introduire des nuances intermédiaires ; il ne force pas une palette exacte.
+- Le chemin de la référence est enregistré avec les paramètres dans un preset local : conserver le fichier à cet emplacement. Une référence manquante doit être resélectionnée ou l'effet désactivé.
+- L'effet est désactivé par défaut et fonctionne après la stylisation, indépendamment du mode de palette.
+
+Tests du moteur spatial : `python -m unittest test_spatial_harmony`.
