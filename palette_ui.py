@@ -1,5 +1,7 @@
 """Contrôles compacts et éditeur de palette dédié."""
 
+from pathlib import Path
+
 from PIL import Image
 from PIL.ImageQt import ImageQt
 from PySide6.QtCore import Qt, QTimer, QSize, Signal
@@ -16,6 +18,21 @@ from palette_engine import (
 )
 from processor import process_image
 from spatial_harmony import harmonize_from_file
+
+
+def reference_start_dir(dialog):
+    settings = getattr(dialog.parent(), "settings", None)
+    if settings is not None:
+        directory = settings.value("ui/reference_dir", "", type=str)
+        if directory and Path(directory).is_dir():
+            return directory
+    return ""
+
+
+def remember_reference_dir(dialog, path):
+    settings = getattr(dialog.parent(), "settings", None)
+    if settings is not None:
+        settings.setValue("ui/reference_dir", str(Path(path).resolve().parent))
 
 
 class EffectPanel(QFrame):
@@ -270,13 +287,15 @@ class PaletteDialog(QDialog):
             QMessageBox.warning(self, "Extraction impossible", str(exc))
 
     def import_reference(self):
-        path, _ = QFileDialog.getOpenFileName(self, "Choisir une image de référence", "",
+        path, _ = QFileDialog.getOpenFileName(self, "Choisir une image de référence", reference_start_dir(self),
                                              "Images (*.png *.jpg *.jpeg *.webp *.bmp *.tif *.tiff);;Tous les fichiers (*)")
         if not path:
             return
         try:
             with Image.open(path) as image:
+                image.load()
                 self.extract_from(image)
+                remember_reference_dir(self, path)
         except Exception as exc:
             QMessageBox.warning(self, "Image illisible", str(exc))
 
@@ -485,13 +504,15 @@ class RGBPaletteDialog(QDialog):
             QMessageBox.warning(self, "Extraction impossible", str(exc))
 
     def import_reference(self):
-        path, _ = QFileDialog.getOpenFileName(self, "Choisir une image déjà stylisée", "",
+        path, _ = QFileDialog.getOpenFileName(self, "Choisir une image déjà stylisée", reference_start_dir(self),
                                              "Images (*.png *.jpg *.jpeg *.webp *.bmp *.tif *.tiff);;Tous les fichiers (*)")
         if not path:
             return
         try:
             with Image.open(path) as image:
+                image.load()
                 self.extract_from(image)
+                remember_reference_dir(self, path)
         except Exception as exc:
             QMessageBox.warning(self, "Image illisible", str(exc))
 
@@ -503,13 +524,16 @@ class RGBPaletteDialog(QDialog):
             # réduction d'affichage : ne pas changer leur échelle avec le zoom.
             # Le rendu de base reste inchangé pendant l'édition de la palette.
             if self.classic_preview is None:
-                params = dict(self.parameters, posterize_enabled=True, poster_mode="rgb", spatial_enabled=False)
+                pre_spatial = (self.parameters.get("spatial_enabled", False)
+                               and self.parameters.get("spatial_stage") == "pre_posterize")
+                params = dict(self.parameters, posterize_enabled=True, poster_mode="rgb", spatial_enabled=pre_spatial)
                 classic = process_image(self.preview_source, params)
                 classic.thumbnail((960, 720), Image.Resampling.NEAREST)
                 self.classic_preview = np.asarray(classic)
             corrected = remap_rgb(self.classic_preview, self.anchors)
             corrected = match_reference(corrected, self.reference)
-            if self.parameters.get("spatial_enabled", False):
+            if (self.parameters.get("spatial_enabled", False)
+                    and self.parameters.get("spatial_stage", "post_style") != "pre_posterize"):
                 corrected = harmonize_from_file(corrected, self.parameters.get("spatial_reference_path", ""),
                                                  self.parameters.get("spatial_strength", 75),
                                                  self.parameters.get("spatial_light", 0))
