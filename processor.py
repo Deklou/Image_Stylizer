@@ -21,6 +21,7 @@ from effects import (
 
 from palette_engine import normalize_palette, posterize_palette
 from palette_matching import RGB_ANCHORS, normalize_anchors, normalize_reference, remap_rgb, match_reference
+from spatial_harmony import harmonize_from_file, reference_version
 
 
 DEFAULT_NOISE_SEED = 12345
@@ -86,6 +87,12 @@ def process_image(image, parameters):
         img_np = remap_rgb(img_np, parameters.get("poster_anchors", RGB_ANCHORS))
         img_np = match_reference(img_np, parameters.get("poster_reference", ()))
 
+    # Harmonisation indépendante du mode de postérisation : apprend une
+    # correction locale sur le rendu final sans remplacer sa géométrie.
+    if parameters.get("spatial_enabled", False):
+        img_np = harmonize_from_file(img_np, parameters.get("spatial_reference_path", ""),
+                                     parameters.get("spatial_strength", 75),
+                                     parameters.get("spatial_light", 0))
     return Image.fromarray(img_np)
 
 
@@ -129,6 +136,11 @@ def build_suffix(parameters):
         if anchors != RGB_ANCHORS or reference:
             digest = hashlib.sha256((",".join(anchors) + "|" + ",".join(reference)).encode("ascii")).hexdigest()[:10]
             suffix += f"_PC{digest}"
+    path = parameters.get("spatial_reference_path", "")
+    strength = int(parameters.get("spatial_strength", 75))
+    if parameters.get("spatial_enabled", False) and path and strength > 0:
+        digest = hashlib.sha256(repr((path, reference_version(path))).encode("utf-8")).hexdigest()[:10]
+        suffix += f"_H{strength}L{int(parameters.get('spatial_light', 0))}_{digest}"
     return suffix
 
 
