@@ -43,6 +43,14 @@ def process_image(image, parameters):
             parameters["bloom_intensity"],
         )
 
+    # Les anciens presets sans emplacement gardent leur rendu historique.
+    spatial_on = parameters.get("spatial_enabled", False)
+    spatial_stage = parameters.get("spatial_stage", "post_style")
+    if spatial_on and spatial_stage == "pre_posterize":
+        img_np = harmonize_from_file(img_np, parameters.get("spatial_reference_path", ""),
+                                     parameters.get("spatial_strength", 75),
+                                     parameters.get("spatial_light", 0))
+
     palette_mode = (parameters.get("posterize_enabled", True)
                     and parameters.get("poster_mode", "rgb") == "palette")
     grade_on = parameters.get("grade_enabled", True) and (
@@ -89,7 +97,7 @@ def process_image(image, parameters):
 
     # Harmonisation indépendante du mode de postérisation : apprend une
     # correction locale sur le rendu final sans remplacer sa géométrie.
-    if parameters.get("spatial_enabled", False):
+    if spatial_on and spatial_stage != "pre_posterize":
         img_np = harmonize_from_file(img_np, parameters.get("spatial_reference_path", ""),
                                      parameters.get("spatial_strength", 75),
                                      parameters.get("spatial_light", 0))
@@ -141,6 +149,8 @@ def build_suffix(parameters):
     if parameters.get("spatial_enabled", False) and path and strength > 0:
         digest = hashlib.sha256(repr((path, reference_version(path))).encode("utf-8")).hexdigest()[:10]
         suffix += f"_H{strength}L{int(parameters.get('spatial_light', 0))}_{digest}"
+        if parameters.get("spatial_stage") == "pre_posterize":
+            suffix += "_PRE"
     return suffix
 
 
