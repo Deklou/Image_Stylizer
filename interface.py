@@ -46,7 +46,8 @@ from style_randomizer import DEFAULT_PARAMETERS, STYLE_FAMILIES, generate_style
 from widgets import ResettableSlider, LoadingBorder
 from gallery import ImageGalleryDialog
 from palette_engine import DEFAULT_PALETTE, normalize_palette, generated_palette
-from palette_ui import EffectPanel, PaletteDialog, PaletteStrip
+from palette_ui import EffectPanel, PaletteDialog, PaletteStrip, RGBPaletteDialog
+from palette_matching import RGB_ANCHORS, normalize_anchors, normalize_reference
 
 
 class ImageStylizerWindow(QMainWindow):
@@ -229,6 +230,8 @@ class ImageStylizerWindow(QMainWindow):
         self.scales = {}
         self.effect_groups = {}
         self.palette_colors = DEFAULT_PALETTE
+        self.rgb_anchors = RGB_ANCHORS
+        self.reference_colors = ()
 
         # Cinq effets, sept réglages. Le bloom et l'étalonnage possèdent
         # chacun deux réglages mais un seul interrupteur par effet.
@@ -244,14 +247,14 @@ class ImageStylizerWindow(QMainWindow):
         ])
         self.poster_mode = QComboBox()
         self.poster_mode.addItem("RGB classique", "rgb")
-        self.poster_mode.addItem("Palette personnalisée", "palette")
-        self.poster_mode.setToolTip("RGB classique : niveaux par canal. Palette : nuances par couleur principale.")
+        self.poster_mode.addItem("Palette personnalisée", "custom")
+        self.poster_mode.setToolTip("Palette personnalisée : modifier le rendu RGB classique ou l’harmoniser avec une référence.")
         poster_layout.insertWidget(0, self.poster_mode)
         self.palette_panel = QWidget()
         palette_layout = QVBoxLayout(self.palette_panel)
         palette_layout.setContentsMargins(0, 3, 0, 0)
         palette_layout.setSpacing(4)
-        self.palette_strip = PaletteStrip(self.palette_colors)
+        self.palette_strip = PaletteStrip(self.rgb_anchors)
         palette_layout.addWidget(self.palette_strip)
         self.palette_info = QLabel()
         self.palette_info.setWordWrap(True)
@@ -568,39 +571,36 @@ class ImageStylizerWindow(QMainWindow):
             group.set_expanded(expanded)
 
     def refresh_effect_summaries(self):
-        for key, group in self.effect_groups.items():
-            items = []
-            for label, param in group.summary_parameters:
-                value = self.controls[param].value()
-                if self.scales[param] == 100:
-                    formatted = f"{value * 100:.0f} %"
-                else:
-                    formatted = f"{value:g}"
-                items.append(f"{label} : {formatted}")
-            if key == "posterize_enabled":
-                mode = self.poster_mode.currentData()
-                levels = int(self.controls["poster_levels"].value())
-                if mode == "palette":
-                    items = [f"Palette · {levels} niveaux · {len(self.palette_colors)} couleurs"]
-                else:
-                    items.insert(0, "RGB")
-            group.set_summary(" · ".join(items))
-        self.palette_panel.setVisible(self.poster_mode.currentData() == "palette")
-        self.palette_strip.set_colors(self.palette_colors)
-        levels = int(self.controls["poster_levels"].value())
-        count = len(generated_palette(self.palette_colors, levels))
-        self.palette_info.setText(f"{len(self.palette_colors)} couleurs principales · {count} nuances")
-    
+        # Aucun résumé sur une ligne supplémentaire dans les sections repliées.
+        mode = self.poster_mode.currentData()
+        self.palette_panel.setVisible(mode in ("custom", "palette"))
+        if mode == "palette":
+            self.palette_strip.set_colors(self.palette_colors)
+            self.palette_info.setText("Ancienne palette dynamique")
+        elif self.reference_colors:
+            self.palette_strip.set_colors(self.reference_colors)
+            self.palette_info.setText(f"Référence · {len(self.reference_colors)} couleurs")
+        else:
+            self.palette_strip.set_colors(self.rgb_anchors)
+            self.palette_info.setText("RGB classique modifiable")
+
     def open_palette_editor(self):
-        # Le pixmap correspond au rendu courant, y compris lors d'un cache-hit.
         result = None
         if self.result_pixmap is not None and self._preview_state in ("ready", "cached"):
             result = fromqpixmap(self.result_pixmap).convert("RGB")
-        dialog = PaletteDialog(self.palette_colors, self.get_parameters(),
-                               self.original_image, result, self)
-        if dialog.exec() == QDialog.Accepted:
-            self.palette_colors = normalize_palette(dialog.colors)
-            self.on_parameter_changed()
+        if self.poster_mode.currentData() == "palette":
+            dialog = PaletteDialog(self.palette_colors, self.get_parameters(),
+                                   self.original_image, result, self)
+            if dialog.exec() == QDialog.Accepted:
+                self.palette_colors = normalize_palette(dialog.colors)
+                self.on_parameter_changed()
+        else:
+            dialog = RGBPaletteDialog(self.rgb_anchors, self.reference_colors,
+                                      self.get_parameters(), self.original_image, result, self)
+            if dialog.exec() == QDialog.Accepted:
+                self.rgb_anchors = normalize_anchors(dialog.anchors)
+                self.reference_colors = normalize_reference(dialog.reference)
+                self.on_parameter_changed()
 
     def add_parameter_row(self, layout, label, key, minimum, maximum, default, scale=1):
         row = QHBoxLayout()
@@ -746,6 +746,8 @@ class ImageStylizerWindow(QMainWindow):
 
         values["poster_mode"] = self.poster_mode.currentData()
         values["poster_palette"] = tuple(self.palette_colors)
+        values["poster_anchors"] = tuple(self.rgb_anchors)
+        values["poster_reference"] = tuple(self.reference_colors)
         values["noise_seed"] = int(self.noise_seed_control.value())
         for key, group in self.effect_groups.items():
             values[key] = bool(group.isChecked())
@@ -763,6 +765,11 @@ class ImageStylizerWindow(QMainWindow):
                 control.setValue(values[key])
             self.noise_seed_control.setValue(int(values["noise_seed"]))
             self.palette_colors = normalize_palette(values.get("poster_palette"))
+            self.rgb_anchors = normalize_anchors(values.get("poster_anchors"))
+            self.reference_colors = normalize_reference(values.get("poster_reference"))
+            # Les presets créés avec la première version restent lisibles.
+            if values.get("poster_mode") == "palette" and self.poster_mode.findData("palette") < 0:
+                self.poster_mode.addItem("Palette dynamique (ancienne)", "palette")
             mode_index = self.poster_mode.findData(values.get("poster_mode", "rgb"))
             self.poster_mode.setCurrentIndex(max(0, mode_index))
             for key, group in self.effect_groups.items():
@@ -787,6 +794,8 @@ class ImageStylizerWindow(QMainWindow):
         # L'exploration fait varier les effets, pas la palette explicitement choisie.
         parameters['poster_mode'] = self.poster_mode.currentData()
         parameters['poster_palette'] = self.palette_colors
+        parameters['poster_anchors'] = self.rgb_anchors
+        parameters['poster_reference'] = self.reference_colors
         self.switch_to_custom_preset()
         self.set_parameters(parameters)
         self.style_info_label.setText(f"Inspiration : {family}")
