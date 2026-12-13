@@ -285,6 +285,12 @@ class ImageStylizerWindow(QMainWindow):
             ("Intensité", "spatial_strength", 0, 100, 75, 1),
             ("Lumière", "spatial_light", 0, 100, 0, 1),
         ], checked=False)
+        self.spatial_stage_combo = QComboBox()
+        self.spatial_stage_combo.addItem("Avant postérisation", "pre_posterize")
+        self.spatial_stage_combo.addItem("Après stylisation", "post_style")
+        self.spatial_stage_combo.setToolTip("Avant : recrée les aplats RGB après correction. Après : rapproche directement les couleurs finales.")
+        self.spatial_stage_combo.currentIndexChanged.connect(lambda _: self.on_parameter_changed())
+        spatial_layout.insertWidget(0, self.spatial_stage_combo)
         self.controls["spatial_strength"].setToolTip("0 : aucune correction ; 100 : correction maximale.")
         self.controls["spatial_light"].setToolTip("0 : conserver la luminosité ; 100 : rapprocher aussi la lumière de la référence.")
         self.spatial_reference_label = QLabel()
@@ -298,7 +304,8 @@ class ImageStylizerWindow(QMainWindow):
         self.clear_spatial_button.clicked.connect(self.clear_spatial_reference)
         spatial_actions.addWidget(self.clear_spatial_button)
         spatial_layout.addLayout(spatial_actions)
-        spatial_note = QLabel("Image déjà stylisée, même cadrage. La correction est locale et conserve les détails de l'image source.")
+        self.spatial_note = QLabel()
+        spatial_note = self.spatial_note
         spatial_note.setWordWrap(True)
         spatial_layout.addWidget(spatial_note)
 
@@ -593,8 +600,10 @@ class ImageStylizerWindow(QMainWindow):
             group.set_expanded(expanded)
 
     def choose_spatial_reference(self):
-        start = str(Path(self.spatial_reference_path).parent) if self.spatial_reference_path else ""
-        path, _ = QFileDialog.getOpenFileName(self, "Choisir une image de référence déjà stylisée", start,
+        start = self.settings.value("ui/reference_dir", "", type=str)
+        if not start or not Path(start).is_dir():
+            start = str(Path(self.spatial_reference_path).parent) if self.spatial_reference_path else str(self.last_input_dir or "")
+        path, _ = QFileDialog.getOpenFileName(self, "Choisir une image de référence", start,
                                              "Images (*.png *.jpg *.jpeg *.webp *.bmp *.tif *.tiff);;Tous les fichiers (*)")
         if not path:
             return
@@ -604,7 +613,9 @@ class ImageStylizerWindow(QMainWindow):
         except Exception as exc:
             QMessageBox.warning(self, "Référence illisible", str(exc))
             return
-        self.spatial_reference_path = str(Path(path).resolve())
+        selected = Path(path).resolve()
+        self.spatial_reference_path = str(selected)
+        self.settings.setValue("ui/reference_dir", str(selected.parent))
         self.on_parameter_changed()
 
     def clear_spatial_reference(self):
@@ -612,6 +623,12 @@ class ImageStylizerWindow(QMainWindow):
         self.on_parameter_changed()
 
     def refresh_effect_summaries(self):
+        stage = self.spatial_stage_combo.currentData()
+        self.spatial_note.setText(
+            "Mode expérimental : la postérisation recrée les aplats après correction. Référence de même cadrage ; une image originale non stylisée peut mieux convenir."
+            if stage == "pre_posterize" else
+            "Image déjà stylisée, même cadrage. Correction locale des couleurs finales."
+        )
         path = self.spatial_reference_path
         if path:
             name = Path(path).name
@@ -800,6 +817,7 @@ class ImageStylizerWindow(QMainWindow):
         values["poster_anchors"] = tuple(self.rgb_anchors)
         values["poster_reference"] = tuple(self.reference_colors)
         values["spatial_reference_path"] = self.spatial_reference_path
+        values["spatial_stage"] = self.spatial_stage_combo.currentData()
         values["noise_seed"] = int(self.noise_seed_control.value())
         for key, group in self.effect_groups.items():
             values[key] = bool(group.isChecked())
@@ -820,6 +838,11 @@ class ImageStylizerWindow(QMainWindow):
             self.rgb_anchors = normalize_anchors(values.get("poster_anchors"))
             self.reference_colors = normalize_reference(values.get("poster_reference"))
             self.spatial_reference_path = str(values.get("spatial_reference_path") or "")
+            stage = parameters.get("spatial_stage")
+            if stage is None:
+                stage = "post_style" if parameters.get("spatial_enabled", False) else "pre_posterize"
+            stage_index = self.spatial_stage_combo.findData(stage)
+            self.spatial_stage_combo.setCurrentIndex(max(0, stage_index))
             # Les presets créés avec la première version restent lisibles.
             if values.get("poster_mode") == "palette" and self.poster_mode.findData("palette") < 0:
                 self.poster_mode.addItem("Palette dynamique (ancienne)", "palette")
@@ -849,7 +872,7 @@ class ImageStylizerWindow(QMainWindow):
         parameters['poster_palette'] = self.palette_colors
         parameters['poster_anchors'] = self.rgb_anchors
         parameters['poster_reference'] = self.reference_colors
-        for key in ("spatial_enabled", "spatial_strength", "spatial_light", "spatial_reference_path"):
+        for key in ("spatial_enabled", "spatial_strength", "spatial_light", "spatial_reference_path", "spatial_stage"):
             parameters[key] = self.get_parameters()[key]
         self.switch_to_custom_preset()
         self.set_parameters(parameters)
