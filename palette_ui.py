@@ -1,0 +1,311 @@
+"""Contrôles compacts et éditeur de palette dédié."""
+
+from PIL import Image
+from PIL.ImageQt import ImageQt
+from PySide6.QtCore import Qt, QTimer, QSize, Signal
+from PySide6.QtGui import QColor, QPainter, QPixmap
+from PySide6.QtWidgets import (
+    QCheckBox, QColorDialog, QDialog, QDialogButtonBox, QFileDialog,
+    QFrame, QHBoxLayout, QLabel, QMessageBox, QPushButton, QScrollArea,
+    QSizePolicy, QSpinBox, QToolButton, QVBoxLayout, QWidget,
+)
+
+from palette_engine import (
+    DEFAULT_PALETTE, MAX_COLORS, extract_palette, generated_palette,
+    normalize_palette, shade_rows,
+)
+from processor import process_image
+
+
+class EffectPanel(QFrame):
+    """Activation de l'effet et affichage des réglages indépendants."""
+    toggled = Signal(bool)
+    expanded_changed = Signal(bool)
+
+    def __init__(self, title, checked=True, expanded=False, parent=None):
+        super().__init__(parent)
+        self.setFrameShape(QFrame.StyledPanel)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(8, 5, 8, 5)
+        outer.setSpacing(3)
+        header = QHBoxLayout()
+        self.check = QCheckBox()
+        self.check.setAccessibleName("Activer " + title)
+        self.check.setToolTip("Activer ou désactiver l'effet")
+        self.check.setChecked(checked)
+        header.addWidget(self.check)
+        self.fold = QToolButton()
+        self.fold.setText(title)
+        self.fold.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        self.fold.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        self.fold.setCheckable(True)
+        self.fold.setAutoRaise(True)
+        self.fold.setToolTip("Afficher ou masquer les réglages")
+        header.addWidget(self.fold, 1)
+        outer.addLayout(header)
+        self.summary = QLabel()
+        self.summary.setWordWrap(True)
+        self.summary.setIndent(23)
+        self.summary.setStyleSheet("color: #9ca8b5; font-size: 11px;")
+        outer.addWidget(self.summary)
+        self.body = QWidget()
+        self.body_layout = QVBoxLayout(self.body)
+        self.body_layout.setContentsMargins(0, 3, 0, 2)
+        self.body_layout.setSpacing(4)
+        outer.addWidget(self.body)
+        self.body.setEnabled(checked)
+        self.check.toggled.connect(self.body.setEnabled)
+        self.check.toggled.connect(self.toggled.emit)
+        self.fold.toggled.connect(self._fold_changed)
+        self.fold.setChecked(expanded)
+        self._fold_changed(expanded)
+
+    def _fold_changed(self, expanded):
+        self.body.setVisible(expanded)
+        self.summary.setVisible(not expanded)
+        self.fold.setArrowType(Qt.DownArrow if expanded else Qt.RightArrow)
+        self.expanded_changed.emit(expanded)
+
+    def set_expanded(self, expanded):
+        self.fold.setChecked(expanded)
+
+    def set_summary(self, text):
+        self.summary.setText(text if self.isChecked() else "Désactivé")
+
+    def isChecked(self):
+        return self.check.isChecked()
+
+    def setChecked(self, checked):
+        self.check.setChecked(checked)
+
+
+class PaletteStrip(QWidget):
+    def __init__(self, colors=(), parent=None):
+        super().__init__(parent)
+        self.colors = tuple(colors)
+        self.setMinimumHeight(20)
+        self.setMaximumHeight(24)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+
+    def sizeHint(self):
+        return QSize(140, 22)
+
+    def set_colors(self, colors):
+        self.colors = tuple(colors)
+        self.update()
+
+    def paintEvent(self, event):
+        if not self.colors:
+            return
+        painter = QPainter(self)
+        n = len(self.colors)
+        for i, value in enumerate(self.colors):
+            color = QColor(value) if isinstance(value, str) else QColor(*value)
+            left = round(i * self.width() / n)
+            right = round((i + 1) * self.width() / n)
+            painter.fillRect(left, 0, max(0, right - left - 1), self.height(), color)
+        painter.end()
+
+
+class PaletteDialog(QDialog):
+    def __init__(self, colors, parameters, original=None, result=None, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Modifier la palette")
+        self.resize(1030, 650)
+        self.setMinimumSize(680, 460)
+        self.colors = normalize_palette(colors)
+        self.parameters = dict(parameters)
+        self.levels = int(parameters["poster_levels"])
+        self.original = original
+        self.result = result
+        self.preview_source = original.copy() if original is not None else None
+        if self.preview_source is not None:
+            self.preview_source.thumbnail((640, 480), Image.Resampling.LANCZOS)
+        self.preview_pixmap = None
+        self.timer = QTimer(self)
+        self.timer.setSingleShot(True)
+        self.timer.setInterval(180)
+        self.timer.timeout.connect(self.refresh_preview)
+
+        outer = QVBoxLayout(self)
+        columns = QHBoxLayout()
+        outer.addLayout(columns, 1)
+        left = QVBoxLayout()
+        columns.addLayout(left, 1)
+        intro = QLabel("Clique sur une couleur pour la modifier. Les nuances sont générées automatiquement selon les niveaux de postérisation.")
+        intro.setWordWrap(True)
+        left.addWidget(intro)
+        self.count_label = QLabel()
+        left.addWidget(self.count_label)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        rows = QWidget()
+        self.rows_layout = QVBoxLayout(rows)
+        self.rows_layout.setAlignment(Qt.AlignTop)
+        self.rows_layout.setContentsMargins(2, 2, 2, 2)
+        self.rows_layout.setSpacing(5)
+        scroll.setWidget(rows)
+        left.addWidget(scroll, 1)
+
+        actions = QHBoxLayout()
+        self.add_button = QPushButton("+ Ajouter")
+        self.add_button.clicked.connect(self.add_color)
+        reset = QPushButton("Réinitialiser")
+        reset.clicked.connect(lambda: self.set_colors(DEFAULT_PALETTE))
+        actions.addWidget(self.add_button)
+        actions.addWidget(reset)
+        left.addLayout(actions)
+
+        count_row = QHBoxLayout()
+        count_row.addWidget(QLabel("Couleurs à extraire :"))
+        self.extract_count = QSpinBox()
+        self.extract_count.setRange(2, MAX_COLORS)
+        self.extract_count.setValue(len(self.colors))
+        count_row.addWidget(self.extract_count)
+        count_row.addStretch()
+        left.addLayout(count_row)
+        from_original = QPushButton("Extraire depuis l'original")
+        from_original.setEnabled(original is not None)
+        from_original.clicked.connect(lambda: self.extract_from(self.original))
+        left.addWidget(from_original)
+        from_result = QPushButton("Extraire depuis le résultat")
+        from_result.setEnabled(result is not None)
+        from_result.setToolTip("Disponible lorsque le rendu actuel est prêt.")
+        from_result.clicked.connect(lambda: self.extract_from(self.result))
+        left.addWidget(from_result)
+        from_file = QPushButton("Importer une image de référence…")
+        from_file.clicked.connect(self.import_reference)
+        left.addWidget(from_file)
+
+        right = QVBoxLayout()
+        columns.addLayout(right, 2)
+        right.addWidget(QLabel("Aperçu de la palette"))
+        self.preview = QLabel("Importe une image pour visualiser le rendu.")
+        self.preview.setAlignment(Qt.AlignCenter)
+        self.preview.setWordWrap(True)
+        self.preview.setMinimumSize(240, 180)
+        self.preview.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
+        self.preview.setFrameShape(QFrame.StyledPanel)
+        right.addWidget(self.preview, 1)
+        note = QLabel("Aperçu rapide à résolution réduite. Le rendu principal et l'export utilisent la résolution source. Le bruit, le contraste et le vignettage peuvent modifier les nuances finales.")
+        note.setWordWrap(True)
+        right.addWidget(note)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.button(QDialogButtonBox.Ok).setText("Appliquer")
+        buttons.button(QDialogButtonBox.Cancel).setText("Annuler")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        outer.addWidget(buttons)
+        self.rebuild()
+
+    def set_colors(self, colors):
+        self.colors = normalize_palette(colors)
+        self.rebuild()
+
+    def rebuild(self):
+        while self.rows_layout.count():
+            item = self.rows_layout.takeAt(0)
+            if item.widget() is not None:
+                item.widget().hide()
+                item.widget().deleteLater()
+        for index, (color, shades) in enumerate(zip(self.colors, shade_rows(self.colors, self.levels))):
+            row = QWidget()
+            layout = QHBoxLayout(row)
+            layout.setContentsMargins(0, 0, 0, 0)
+            swatch = QPushButton(color)
+            swatch.setFixedWidth(92)
+            rgb = QColor(color)
+            fg = "#111111" if (0.299 * rgb.red() + 0.587 * rgb.green() + 0.114 * rgb.blue()) > 145 else "#FFFFFF"
+            swatch.setStyleSheet(f"background-color: {color}; color: {fg}; border: 1px solid #777; padding: 5px;")
+            swatch.setToolTip("Modifier cette couleur")
+            swatch.clicked.connect(lambda _=False, i=index: self.edit_color(i))
+            layout.addWidget(swatch)
+            layout.addWidget(PaletteStrip(shades), 1)
+            remove = QPushButton("×")
+            remove.setFixedWidth(28)
+            remove.setToolTip("Supprimer cette couleur")
+            remove.setEnabled(len(self.colors) > 2)
+            remove.clicked.connect(lambda _=False, i=index: self.remove_color(i))
+            layout.addWidget(remove)
+            self.rows_layout.addWidget(row)
+        actual = len(generated_palette(self.colors, self.levels))
+        self.count_label.setText(f"{len(self.colors)} couleurs principales · {self.levels} niveaux · {actual} nuances distinctes")
+        self.add_button.setEnabled(len(self.colors) < MAX_COLORS)
+        if self.preview_source is not None:
+            self.timer.start()
+
+    def choose_color(self, initial):
+        # Le dialogue Qt propose la saisie HEX et, selon la plateforme, la pipette.
+        return QColorDialog.getColor(QColor(initial), self, "Choisir une couleur",
+                                     QColorDialog.DontUseNativeDialog)
+
+    def edit_color(self, index):
+        picked = self.choose_color(self.colors[index])
+        if not picked.isValid():
+            return
+        value = picked.name().upper()
+        if value in self.colors and value != self.colors[index]:
+            QMessageBox.information(self, "Palette", "Cette couleur existe déjà.")
+            return
+        colors = list(self.colors)
+        colors[index] = value
+        self.set_colors(colors)
+
+    def add_color(self):
+        if len(self.colors) >= MAX_COLORS:
+            return
+        picked = self.choose_color("#808080")
+        if not picked.isValid():
+            return
+        value = picked.name().upper()
+        if value in self.colors:
+            QMessageBox.information(self, "Palette", "Cette couleur existe déjà.")
+            return
+        self.set_colors(self.colors + (value,))
+
+    def remove_color(self, index):
+        if len(self.colors) > 2:
+            self.set_colors(tuple(c for i, c in enumerate(self.colors) if i != index))
+
+    def extract_from(self, image):
+        if image is None:
+            return
+        try:
+            self.set_colors(extract_palette(image, self.extract_count.value()))
+        except Exception as exc:
+            QMessageBox.warning(self, "Extraction impossible", str(exc))
+
+    def import_reference(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Choisir une image de référence", "",
+                                             "Images (*.png *.jpg *.jpeg *.webp *.bmp *.tif *.tiff);;Tous les fichiers (*)")
+        if not path:
+            return
+        try:
+            with Image.open(path) as image:
+                self.extract_from(image)
+        except Exception as exc:
+            QMessageBox.warning(self, "Image illisible", str(exc))
+
+    def refresh_preview(self):
+        if self.preview_source is None:
+            return
+        params = dict(self.parameters, posterize_enabled=True, poster_mode="palette",
+                      poster_palette=self.colors)
+        try:
+            image = process_image(self.preview_source, params)
+            self.preview_pixmap = QPixmap.fromImage(ImageQt(image))
+            self.show_preview()
+        except Exception as exc:
+            self.preview_pixmap = None
+            self.preview.setText("Aperçu impossible : " + str(exc))
+
+    def show_preview(self):
+        if self.preview_pixmap is not None:
+            self.preview.setPixmap(self.preview_pixmap.scaled(
+                self.preview.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, "preview"):
+            self.show_preview()
