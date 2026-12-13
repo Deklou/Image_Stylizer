@@ -3,7 +3,7 @@ import secrets
 import os
 
 from PIL import Image
-from PIL.ImageQt import ImageQt
+from PIL.ImageQt import ImageQt, fromqpixmap
 from PySide6.QtCore import Qt, QTimer, QEvent
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (
@@ -45,6 +45,8 @@ from widgets import ImageCanvas, ViewTransform
 from style_randomizer import DEFAULT_PARAMETERS, STYLE_FAMILIES, generate_style
 from widgets import ResettableSlider, LoadingBorder
 from gallery import ImageGalleryDialog
+from palette_engine import DEFAULT_PALETTE, normalize_palette, generated_palette
+from palette_ui import EffectPanel, PaletteDialog, PaletteStrip
 
 
 class ImageStylizerWindow(QMainWindow):
@@ -216,10 +218,17 @@ class ImageStylizerWindow(QMainWindow):
         parameters_title = QLabel("Paramètres")
         parameters_title.setStyleSheet("font-size: 18px; font-weight: bold;")
         settings_layout.addWidget(parameters_title)
+        fold_row = QHBoxLayout()
+        for text, expanded in (("Tout réduire", False), ("Tout déplier", True)):
+            button = QPushButton(text)
+            button.clicked.connect(lambda _=False, value=expanded: self.set_all_effects_expanded(value))
+            fold_row.addWidget(button)
+        settings_layout.addLayout(fold_row)
 
         self.controls = {}
         self.scales = {}
         self.effect_groups = {}
+        self.palette_colors = DEFAULT_PALETTE
 
         # Cinq effets, sept réglages. Le bloom et l'étalonnage possèdent
         # chacun deux réglages mais un seul interrupteur par effet.
@@ -230,9 +239,28 @@ class ImageStylizerWindow(QMainWindow):
             ("Seuil", "bloom_threshold", 0, 255, 100, 1),
             ("Intensité", "bloom_intensity", 0, 200, 20, 100),
         ])
-        self.add_effect_group(settings_layout, "Postérisation", "posterize_enabled", [
+        poster_layout = self.add_effect_group(settings_layout, "Postérisation", "posterize_enabled", [
             ("Niveaux", "poster_levels", 2, 20, 5, 1),
         ])
+        self.poster_mode = QComboBox()
+        self.poster_mode.addItem("RGB classique", "rgb")
+        self.poster_mode.addItem("Palette personnalisée", "palette")
+        self.poster_mode.setToolTip("RGB classique : niveaux par canal. Palette : nuances par couleur principale.")
+        poster_layout.insertWidget(0, self.poster_mode)
+        self.palette_panel = QWidget()
+        palette_layout = QVBoxLayout(self.palette_panel)
+        palette_layout.setContentsMargins(0, 3, 0, 0)
+        palette_layout.setSpacing(4)
+        self.palette_strip = PaletteStrip(self.palette_colors)
+        palette_layout.addWidget(self.palette_strip)
+        self.palette_info = QLabel()
+        self.palette_info.setWordWrap(True)
+        palette_layout.addWidget(self.palette_info)
+        edit_palette = QPushButton("Modifier la palette…")
+        edit_palette.clicked.connect(self.open_palette_editor)
+        palette_layout.addWidget(edit_palette)
+        poster_layout.addWidget(self.palette_panel)
+        self.poster_mode.currentIndexChanged.connect(lambda _: self.on_parameter_changed())
         noise_layout = self.add_effect_group(settings_layout, "Bruit", "noise_enabled", [
             ("Quantité", "noise_amount", 0, 50, 0, 1),
         ])
@@ -249,6 +277,7 @@ class ImageStylizerWindow(QMainWindow):
             ("Intensité", "vignette_amount", 0, 100, 30, 1),
         ], checked=False)
 
+        self.refresh_effect_summaries()
         settings_layout.addStretch()
         settings_scroll = QScrollArea()
         settings_scroll.setFixedWidth(360)
@@ -522,22 +551,56 @@ class ImageStylizerWindow(QMainWindow):
         return True
 
     def add_effect_group(self, layout, title, enabled_key, parameters, checked=True):
-        group = QGroupBox(title)
-        group.setCheckable(True)
-        group.setChecked(checked)
-        group_layout = QVBoxLayout(group)
-        group_layout.setContentsMargins(9, 10, 9, 5)
-        group_layout.setSpacing(4)
+        preference = f"ui/effects/{enabled_key}/expanded"
+        expanded = self.settings.value(preference, enabled_key == "posterize_enabled", type=bool)
+        group = EffectPanel(title, checked, expanded)
+        group.summary_parameters = [(label, key) for label, key, *_ in parameters]
         self.effect_groups[enabled_key] = group
-
         for label, key, minimum, maximum, default, scale in parameters:
-            self.add_parameter_row(
-                group_layout, label, key, minimum, maximum, default, scale
-            )
-
+            self.add_parameter_row(group.body_layout, label, key, minimum, maximum, default, scale)
         group.toggled.connect(lambda _checked: self.on_parameter_changed())
+        group.expanded_changed.connect(lambda opened, k=preference: self.settings.setValue(k, opened))
         layout.addWidget(group)
-        return group_layout
+        return group.body_layout
+
+    def set_all_effects_expanded(self, expanded):
+        for group in self.effect_groups.values():
+            group.set_expanded(expanded)
+
+    def refresh_effect_summaries(self):
+        for key, group in self.effect_groups.items():
+            items = []
+            for label, param in group.summary_parameters:
+                value = self.controls[param].value()
+                if self.scales[param] == 100:
+                    formatted = f"{value * 100:.0f} %"
+                else:
+                    formatted = f"{value:g}"
+                items.append(f"{label} : {formatted}")
+            if key == "posterize_enabled":
+                mode = self.poster_mode.currentData()
+                levels = int(self.controls["poster_levels"].value())
+                if mode == "palette":
+                    items = [f"Palette · {levels} niveaux · {len(self.palette_colors)} couleurs"]
+                else:
+                    items.insert(0, "RGB")
+            group.set_summary(" · ".join(items))
+        self.palette_panel.setVisible(self.poster_mode.currentData() == "palette")
+        self.palette_strip.set_colors(self.palette_colors)
+        levels = int(self.controls["poster_levels"].value())
+        count = len(generated_palette(self.palette_colors, levels))
+        self.palette_info.setText(f"{len(self.palette_colors)} couleurs principales · {count} nuances")
+    
+    def open_palette_editor(self):
+        # Le pixmap correspond au rendu courant, y compris lors d'un cache-hit.
+        result = None
+        if self.result_pixmap is not None and self._preview_state in ("ready", "cached"):
+            result = fromqpixmap(self.result_pixmap).convert("RGB")
+        dialog = PaletteDialog(self.palette_colors, self.get_parameters(),
+                               self.original_image, result, self)
+        if dialog.exec() == QDialog.Accepted:
+            self.palette_colors = normalize_palette(dialog.colors)
+            self.on_parameter_changed()
 
     def add_parameter_row(self, layout, label, key, minimum, maximum, default, scale=1):
         row = QHBoxLayout()
@@ -662,6 +725,7 @@ class ImageStylizerWindow(QMainWindow):
     def on_parameter_changed(self):
         if self.applying_preset:
             return
+        self.refresh_effect_summaries()
         # Modifier manuellement un effet ne modifie jamais le preset sauvegardé.
         if self.preset_combo.currentIndex() != 0:
             self.preset_combo.blockSignals(True)
@@ -680,6 +744,8 @@ class ImageStylizerWindow(QMainWindow):
             else:
                 values[key] = float(value)
 
+        values["poster_mode"] = self.poster_mode.currentData()
+        values["poster_palette"] = tuple(self.palette_colors)
         values["noise_seed"] = int(self.noise_seed_control.value())
         for key, group in self.effect_groups.items():
             values[key] = bool(group.isChecked())
@@ -696,11 +762,15 @@ class ImageStylizerWindow(QMainWindow):
             for key, control in self.controls.items():
                 control.setValue(values[key])
             self.noise_seed_control.setValue(int(values["noise_seed"]))
+            self.palette_colors = normalize_palette(values.get("poster_palette"))
+            mode_index = self.poster_mode.findData(values.get("poster_mode", "rgb"))
+            self.poster_mode.setCurrentIndex(max(0, mode_index))
             for key, group in self.effect_groups.items():
                 group.setChecked(bool(values[key]))
         finally:
             self.applying_preset = False
         # Un seul recalcul, lorsque tous les contrôles ont été mis à jour.
+        self.refresh_effect_summaries()
         self.update_preview()
 
     def switch_to_custom_preset(self):
@@ -714,6 +784,9 @@ class ImageStylizerWindow(QMainWindow):
     def randomize_parameters(self):
         family_filter = self.style_family_combo.currentData()
         family, parameters = generate_style(family=family_filter)
+        # L'exploration fait varier les effets, pas la palette explicitement choisie.
+        parameters['poster_mode'] = self.poster_mode.currentData()
+        parameters['poster_palette'] = self.palette_colors
         self.switch_to_custom_preset()
         self.set_parameters(parameters)
         self.style_info_label.setText(f"Inspiration : {family}")
