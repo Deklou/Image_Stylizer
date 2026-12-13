@@ -36,6 +36,8 @@ Tests du moteur : `python -m unittest test_palette`.
 - Le moteur compare les positions et contours, tente de compenser les petits décalages de translation, puis apprend des corrections locales tenant compte de la couleur source. Il ne copie pas les pixels ni la géométrie de référence.
 - Les objets déplacés et les zones sans détails peuvent créer de mauvaises correspondances. Le mode peut également introduire des nuances intermédiaires ; il ne force pas une palette exacte.
 - Le chemin de la référence est enregistré avec les paramètres dans un preset local : conserver le fichier à cet emplacement. Une référence manquante doit être resélectionnée ou l'effet désactivé.
-- L'effet est désactivé par défaut et fonctionne après la stylisation, indépendamment du mode de palette.
+- L'effet est désactivé par défaut. **Avant postérisation** corrige après le flou et le bloom, puis laisse la postérisation recréer les aplats. **Après stylisation** corrige le rendu final comme auparavant. Les anciens presets avec harmonisation active conservent leur emplacement historique.
+- Le mode avant postérisation est expérimental : une référence non stylisée de même cadrage peut être préférable, car une référence déjà stylisée peut recevoir une seconde fois les effets chromatiques.
+- Le dernier dossier de référence est mémorisé localement et partagé entre les sélecteurs de palette et d'harmonisation, indépendamment du preset.
 
 Tests du moteur spatial : `python -m unittest test_spatial_harmony`.
