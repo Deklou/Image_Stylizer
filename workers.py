@@ -5,6 +5,7 @@ from PySide6.QtCore import QThread, Signal
 from PIL import Image
 
 from processor import process_image
+from spatial_harmony import reference_version
 
 
 class PreviewWorker(QThread):
@@ -137,6 +138,8 @@ class PreviewCache:
             str(path),
             source_version,
             self.normalize_parameters(parameters),
+            reference_version(parameters.get("spatial_reference_path"))
+            if parameters.get("spatial_enabled", False) else None,
             tuple(preview_size),
         )
 
