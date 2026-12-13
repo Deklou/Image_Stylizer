@@ -21,6 +21,7 @@ DEFAULT_PARAMETERS = {
     "poster_anchors": RGB_ANCHORS,
     "poster_reference": (),
     "spatial_enabled": False,
+    "spatial_stage": "pre_posterize",
     "spatial_reference_path": "",
     "spatial_strength": 75,
     "spatial_light": 0,
