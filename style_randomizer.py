@@ -7,12 +7,16 @@ sept paramètres sur l'intégralité de leurs plages techniques.
 
 import random
 
+from palette_engine import DEFAULT_PALETTE
+
 
 DEFAULT_PARAMETERS = {
     "blur_kernel": 11,
     "bloom_threshold": 100,
     "bloom_intensity": 0.20,
     "poster_levels": 5,
+    "poster_mode": "rgb",
+    "poster_palette": DEFAULT_PALETTE,
     "noise_amount": 0,
     "blue_strength": 1.40,
     "yellow_strength": 1.10,
